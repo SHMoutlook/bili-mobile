@@ -1,0 +1,57 @@
+# Learn more https://www.gnu.org/software/bash/manual/html_node/Filename-Expansion.html
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.keystore
+*.mobileprovision
+
+# Android 构建产物
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/index.android.bundle
+
+# 签名配置（含密码，绝不提交）
+keystore.properties
+*.keystore
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env
+.env*.local
+
+# 本地账号登录态（含 SESSDATA 等凭证）
+src/api/devSession.local.ts
+
+# typescript
+*.tsbuildinfo
+
+# generated native folders
+/ios
+/android
