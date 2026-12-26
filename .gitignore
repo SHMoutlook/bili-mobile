@@ -52,6 +52,9 @@ src/api/devSession.local.ts
 # typescript
 *.tsbuildinfo
 
+# 编译成品：放在仓库根目录方便拷贝，但不进版本库（30MB 二进制）
+*.apk
+
 # generated native folders
 /ios
 /android
