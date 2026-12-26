@@ -9,7 +9,11 @@ import {
   LayoutChangeEvent,
   BackHandler,
   Platform,
+  Modal,
+  ScrollView,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import Constants from 'expo-constants';
 import { VideoView, useVideoPlayer, VideoSource } from 'expo-video';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useEvent } from 'expo';
@@ -33,10 +37,18 @@ const LONG_PRESS_MS = 400;
 const SRC_HEADERS = { Referer: 'https://www.bilibili.com/', 'User-Agent': UA };
 
 /**
- * DASH（自建 MPD）分片请求头：只带 Referer，不要覆盖 User-Agent。
- * 实测 B 站视频分片节点会对「Chrome 移动 UA」返回 403，只带 Referer + ExoPlayer 默认 UA 才是 206。
+ * DASH（自建 MPD）分片请求头：Referer 必需；UA 必须显式给一个正常值。
+ *
+ * 为什么 UA 不能交给播放器默认值：expo-video 的原生默认 UA 由
+ * `Util.getUserAgent(context, 应用名)` 拼出，而本应用名「哔哩盒子」全为非 ASCII，
+ * 会被过滤成空串，最终得到畸形 UA（形如 "/1.0 (Linux;Android 14...) ExoPlayerLib/1.5.1"），
+ * B 站 CDN 对这种 UA 直接 403。实测 `Mozilla/5.0` 可稳定拿到 206。
+ * （反之，完整的 Chrome/Android 浏览器 UA 也会被识别并 403，所以只用最简值。）
  */
-const DASH_HEADERS = { Referer: 'https://www.bilibili.com/' };
+const DASH_HEADERS = {
+  Referer: 'https://www.bilibili.com/',
+  'User-Agent': 'Mozilla/5.0',
+};
 
 /** 同一视频的 DASH 信息只拉一次（档位预取与真正播放共用同一个请求） */
 const dashInfoCache: Record<string, Promise<DashPlayInfo>> = {};
@@ -126,6 +138,13 @@ export default function VideoPlayer({
   /* 播放设置面板：弹幕/倍速/清晰度统一收进一个「…」按钮 */
   const [menu, setMenu] = useState<'none' | 'root' | 'rate' | 'quality'>('none');
   const [qualityTip, setQualityTip] = useState('');
+
+  /* ---------- 播放失败诊断 ----------
+     用户设备上失败时无法看 logcat，这里把失败现场（错误信息、MPD 片段、档位等）
+     收集成纯文本，弹窗展示并可一键复制，方便直接贴回开发侧定位。 */
+  const [diag, setDiag] = useState('');
+  const lastErrorRef = useRef('');
+  const mpdInfoRef = useRef<{ uri: string; xml: string; qn: number } | null>(null);
 
   const player = useVideoPlayer(null);
   const { isPlaying } = useEvent(player, 'playingChange', { isPlaying: player.playing });
@@ -238,9 +257,11 @@ export default function VideoPlayer({
             setQualities(dashSupported ? info.qualities : info.qualities.filter((q) => !q.dash));
           }
           const manifest = buildDashManifest(info, quality);
-          if (!manifest) throw new Error('该清晰度暂不可用');
+          if (!manifest) throw new Error('该清晰度暂不可用（MPD 生成失败）');
           const file = new File(Paths.cache, `bili_${bvid}_${cid}_${quality}_${Date.now()}.mpd`);
           await file.write(manifest.xml);
+          // 记录现场，失败时随诊断弹窗一起带出
+          mpdInfoRef.current = { uri: file.uri, xml: manifest.xml, qn: quality };
           // 本地文件 URI 没有标准扩展名推断的保障，显式声明为 DASH
           src = { uri: file.uri, contentType: 'dash', headers: DASH_HEADERS };
         } else {
@@ -262,6 +283,8 @@ export default function VideoPlayer({
         setSourceReady(true);
       } catch (e: any) {
         if (!alive) return;
+        // 先记录失败现场再看是否回退，保证诊断弹窗能带出真实原因
+        if (!localMode && isDashQuality(qualityRef.current)) setDiag(buildDiag('加载播放源失败', e));
         if (tryDashFallback()) return;
         setLoadError(e?.message || '播放地址获取失败');
       }
@@ -309,6 +332,41 @@ export default function VideoPlayer({
     qualityTipTimerRef.current = setTimeout(() => setQualityTip(''), 2800);
   }, []);
 
+  /* 记录 ExoPlayer 的真实错误信息（statusChange 的 payload.error.message 里含 Response code 等） */
+  useEffect(() => {
+    const sub = player.addListener('statusChange', (payload: any) => {
+      const msg = payload?.error?.message;
+      if (payload?.status === 'error' && msg) lastErrorRef.current = String(msg);
+    });
+    return () => sub.remove();
+  }, [player]);
+
+  /** 组装诊断文本：阶段 + 环境 + 档位 + 错误 + MPD 片段 */
+  const buildDiag = useCallback(
+    (stage: string, err?: any) => {
+      const qn = qualityRef.current;
+      const lines: string[] = [];
+      lines.push(`[阶段] ${stage}`);
+      lines.push(`[时间] ${new Date().toISOString()}`);
+      lines.push(`[应用] v${Constants.expoConfig?.version ?? '?'} / ${Platform.OS} ${String(Platform.Version)}`);
+      lines.push(`[视频] bvid=${bvid} cid=${cid} page=${page}`);
+      lines.push(`[档位] qn=${qn} isDash=${isDashQuality(qn)} localMode=${localMode}`);
+      lines.push(`[播放器状态] ${player.status}`);
+      lines.push(`[错误] ${err?.message || lastErrorRef.current || '（无）'}`);
+      if (isDashQuality(qn)) lines.push('[DASH请求头] Referer=https://www.bilibili.com/ + User-Agent=Mozilla/5.0');
+      if (err?.stack) lines.push(`[堆栈] ${String(err.stack).slice(0, 500)}`);
+      const mpd = mpdInfoRef.current;
+      if (mpd) {
+        lines.push(`[MPD] ${mpd.uri}`);
+        lines.push(`[MPD内容前1200字]\n${mpd.xml.slice(0, 1200)}`);
+      } else {
+        lines.push('[MPD] （本次未生成）');
+      }
+      return lines.join('\n');
+    },
+    [bvid, cid, page, localMode, player],
+  );
+
   /* 媒体真正就绪后补一次续播 seek：见 pendingSeekRef 的注释 */
   useEffect(() => {
     if (status !== 'readyToPlay') return;
@@ -327,6 +385,8 @@ export default function VideoPlayer({
   /* 播放出错：DASH 档先回退 720P，仍失败才报错 */
   useEffect(() => {
     if (status !== 'error') return;
+    // 非本地模式：把错误现场弹出来（含 ExoPlayer 的 message，如 Response code: 403）
+    if (!localMode) setDiag(buildDiag('播放器错误（ExoPlayer）'));
     if (tryDashFallback()) return;
     setLoadError('播放失败');
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -631,10 +691,42 @@ export default function VideoPlayer({
 
   const fallbackUri = useMemo(() => getPlayerUrl(bvid, aid, cid, page), [bvid, aid, cid, page]);
 
+  /* ---------- 失败诊断弹窗（可一键复制，便于把现场贴回开发侧） ---------- */
+  const diagModal = (
+    <Modal visible={!!diag} transparent animationType="fade" onRequestClose={() => setDiag('')}>
+      <View style={styles.diagBackdrop}>
+        <View style={styles.diagCard}>
+          <Text style={styles.diagTitle}>播放失败诊断</Text>
+          <ScrollView style={styles.diagScroll} contentContainerStyle={styles.diagScrollInner}>
+            <Text style={styles.diagText} selectable>
+              {diag}
+            </Text>
+          </ScrollView>
+          <View style={styles.diagActions}>
+            <Pressable
+              style={[styles.diagBtn, styles.diagBtnPrimary]}
+              onPress={async () => {
+                await Clipboard.setStringAsync(diag);
+                showQualityTip('已复制诊断信息');
+              }}
+            >
+              <Ionicons name="copy-outline" size={15} color="#fff" />
+              <Text style={styles.diagBtnText}>复制</Text>
+            </Pressable>
+            <Pressable style={styles.diagBtn} onPress={() => setDiag('')}>
+              <Text style={styles.diagBtnText}>关闭</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+
   /* ---------- 回退：WebView 官方播放器 ---------- */
   if (loadError) {
     return (
       <View style={styles.root}>
+        {diagModal}
         <WebView
           key={fallbackUri}
           source={{ uri: fallbackUri, headers: { Referer: 'https://www.bilibili.com/' } }}
@@ -667,6 +759,7 @@ export default function VideoPlayer({
 
   return (
     <View style={styles.root} onLayout={onLayout}>
+      {diagModal}
       <VideoView
         style={styles.video}
         player={player}
@@ -1059,6 +1152,37 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   qualityTipText: { color: '#fff', fontSize: 12 },
+  diagBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'center', padding: 16 },
+  diagCard: {
+    backgroundColor: '#0E1116',
+    borderRadius: 14,
+    padding: 14,
+    maxHeight: '80%',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#2A2F38',
+  },
+  diagTitle: { color: '#fff', fontSize: 15, fontWeight: '700', marginBottom: 10 },
+  diagScroll: { flexGrow: 0 },
+  diagScrollInner: { paddingBottom: 8 },
+  diagText: {
+    color: '#B9C2CF',
+    fontSize: 11,
+    lineHeight: 16,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : undefined,
+  },
+  diagActions: { flexDirection: 'row', gap: 10, marginTop: 12 },
+  diagBtn: {
+    flex: 1,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#22272F',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexDirection: 'row',
+    gap: 6,
+  },
+  diagBtnPrimary: { backgroundColor: colors.accent },
+  diagBtnText: { color: '#fff', fontSize: 13, fontWeight: '600' },
   ctrlBtn: { padding: 2 },
   timeText: { color: '#fff', fontSize: 11, fontVariant: ['tabular-nums'] },
   timeTotal: { color: 'rgba(255,255,255,0.6)' },
