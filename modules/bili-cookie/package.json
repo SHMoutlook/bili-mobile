@@ -1,0 +1,7 @@
+{
+  "name": "bili-cookie",
+  "version": "1.0.0",
+  "description": "读取 Android WebView 的 CookieManager（用于内嵌官方登录页后取登录态）",
+  "main": "index.ts",
+  "private": true
+}

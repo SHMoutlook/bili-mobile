@@ -123,6 +123,20 @@ export function applyCookiesFromUrl(url: string | undefined) {
   if (changed) persist();
 }
 
+/** 写入一组登录 cookie（来自 WebView 官方登录页读取到的 CookieManager） */
+export function setAuthCookies(map: Record<string, string>) {
+  let changed = false;
+  for (const name of Object.keys(map)) {
+    const value = map[name];
+    if (!value) continue;
+    if (cookieJar[name] !== value) {
+      cookieJar[name] = value;
+      changed = true;
+    }
+  }
+  if (changed) persist();
+}
+
 function buildQuery(params?: Record<string, any>): string {
   if (!params) return '';
   return Object.keys(params)

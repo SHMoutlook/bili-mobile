@@ -32,6 +32,12 @@ const LONG_PRESS_MS = 400;
 
 const SRC_HEADERS = { Referer: 'https://www.bilibili.com/', 'User-Agent': UA };
 
+/**
+ * DASH（自建 MPD）分片请求头：只带 Referer，不要覆盖 User-Agent。
+ * 实测 B 站视频分片节点会对「Chrome 移动 UA」返回 403，只带 Referer + ExoPlayer 默认 UA 才是 206。
+ */
+const DASH_HEADERS = { Referer: 'https://www.bilibili.com/' };
+
 /** 同一视频的 DASH 信息只拉一次（档位预取与真正播放共用同一个请求） */
 const dashInfoCache: Record<string, Promise<DashPlayInfo>> = {};
 function fetchDashInfo(bvid: string, cid: number): Promise<DashPlayInfo> {
@@ -236,7 +242,7 @@ export default function VideoPlayer({
           const file = new File(Paths.cache, `bili_${bvid}_${cid}_${quality}_${Date.now()}.mpd`);
           await file.write(manifest.xml);
           // 本地文件 URI 没有标准扩展名推断的保障，显式声明为 DASH
-          src = { uri: file.uri, contentType: 'dash' };
+          src = { uri: file.uri, contentType: 'dash', headers: DASH_HEADERS };
         } else {
           const info = await getPlayUrl(bvid, cid, quality);
           src = { uri: info.url, headers: SRC_HEADERS };
